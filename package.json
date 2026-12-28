@@ -1,7 +1,7 @@
 {
   "name": "deepseek-websearch-mcp",
   "version": "1.1.0",
-  "description": "DeepSeek 官方 Search/Fetch API 的 MCP server（官方 SDK 构建，webSearch/imageSearch/webFetch 三工具，支持图片搜索（以文搜图/以图搜图）、时效过滤、超时重试与结构化输出）",
+  "description": "DeepSeek / StepFun 搜索 API 的 MCP server（官方 SDK 构建，webSearch 支持 DeepSeek→StepFun 多源回退，imageSearch 支持以文搜图/以图搜图，webFetch 抓取网页，含时效过滤、超时重试、结构化输出与 .env 配置）",
   "type": "module",
   "bin": {
     "deepseek-websearch-mcp": "server.mjs"
@@ -9,21 +9,23 @@
   "files": [
     "server.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    ".env.example"
   ],
   "engines": {
     "node": ">=18"
   },
   "keywords": [
     "deepseek",
+    "stepfun",
     "mcp",
     "mcp-server",
     "model-context-protocol",
     "web-search",
     "image-search",
     "search-by-image",
-    "search",
-    "web-fetch"
+    "web-fetch",
+    "search"
   ],
   "author": "zengzoxiong",
   "license": "MIT",

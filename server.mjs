@@ -3,9 +3,10 @@
  * DeepSeek Search MCP — DeepSeek 联网搜索（网页 / 图片）的 stdio MCP server
  *
  * 基于 MCP 官方 SDK（@modelcontextprotocol/server）构建，协议层零手写。
- * 底层为官方 Search / Fetch API（https://api-docs.deepseek.com/zh-cn/api/search）：
+ * 网页搜索支持多搜索源回退，按 API Key 是否存在依次选择（默认 deepseek → stepfun → 其他）：
  *   POST https://api.deepseek.com/v1/tools/search  网页搜索与图片搜索（type 区分）
- *   POST https://api.deepseek.com/v1/tools/fetch   抓取单页转 Markdown
+ *   POST https://api.deepseek.com/v1/tools/fetch   抓取单页转 Markdown（webFetch）
+ *   POST https://api.stepfun.com/v1/search         网页搜索（StepFun）
  *
  * 工具:
  *   webSearch(query, count?, freshness?, ori_question?, localization?, need_content?)
@@ -20,12 +21,14 @@
  *   3. imageSearch 以一个工具覆盖以文搜图与以图搜图：传图即以图搜图，否则以文搜图。
  *
  * 运行: node server.mjs（stdio 传输，Node 18+）
- * 鉴权: 环境变量 DEEPSEEK_API_KEY（必需，在 MCP 注册配置的 env 中填写）
+ * 配置: 支持从 .env 读取环境变量（已存在的进程环境变量优先，不会被 .env 覆盖）；
+ *       网页搜索至少配置 DEEPSEEK_API_KEY 或 STEPFUN_API_KEY 之一，imageSearch / webFetch 需 DEEPSEEK_API_KEY
  * 容错: 指数避让，首次请求 10s 超时，重试时超时与间隔逐次翻倍（超时 10s→20s→40s，间隔 0.5s→1s），
  *       服务端返回 Retry-After 时在其范围内优先遵循；对网络错误与 HTTP 408/429/5xx 自动重试 2 次，无需配置
- * 计费: 5 元/千次成功请求（失败/空结果不计费），每账号 Search 100 QPS、Fetch 25 QPS
+ * 计费: 成功请求计费（失败/空结果不计费），单价与限流以各搜索源官方文档为准
  */
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
@@ -34,6 +37,9 @@ import * as z from "zod/v4";
 const API_BASE = "https://api.deepseek.com";
 const SEARCH_PATH = "/v1/tools/search";
 const FETCH_PATH = "/v1/tools/fetch";
+const STEPFUN_BASE = "https://api.stepfun.com";
+const STEPFUN_SEARCH_PATH = "/v1/search";
+const STEPFUN_COUNT_MAX = 20; // StepFun n 上限（DeepSeek 为 50）
 // 快捷时效语义: pd=过去24小时 pw=过去7天 pm=过去31天 py=过去365天
 const FRESHNESS_DAYS = { pd: 1, pw: 7, pm: 31, py: 365 };
 const QUERY_MAX = 10000;      // 官方: query / ori_question 1~10000 个 Unicode 字符
@@ -51,6 +57,50 @@ const WAIT_MAX_MS = 8000;
 const MAX_RETRIES = 2;
 /** 指数避让取值：base 起步每次翻倍，封顶 cap；n 从 0 计 */
 const expo = (base, cap, n) => Math.min(base * 2 ** n, cap);
+
+/**
+ * 从 .env 读取环境变量。已存在的进程环境变量优先，不会被 .env 覆盖。
+ * 查找顺序：当前工作目录/.env、脚本所在目录/.env（前者优先）。
+ * 支持 `export KEY=VALUE`、单/双引号包裹、以及行尾 `# 注释`。
+ */
+function loadDotEnv() {
+  const candidates = [
+    resolve(process.cwd(), ".env"),
+    fileURLToPath(new URL("./.env", import.meta.url)),
+  ];
+  const seen = new Set();
+  for (const file of candidates) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    let raw;
+    try {
+      raw = readFileSync(file, "utf-8");
+    } catch {
+      continue; // 文件不存在则跳过
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+      if (!m) continue;
+      const key = m[1];
+      let val = m[2].trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      } else {
+        val = val.replace(/\s+#.*$/, "").trim();
+      }
+      if (process.env[key] === undefined) process.env[key] = val;
+    }
+  }
+}
+
+/** 取第一个非空的 API Key（按名称顺序），都没有时返回空串 */
+function getKey(...names) {
+  for (const n of names) {
+    const v = (process.env[n] || "").trim();
+    if (v) return v;
+  }
+  return "";
+}
 
 const { name, version } = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf-8")
@@ -78,13 +128,13 @@ function freshnessToOps(freshness) {
 const HTTP_HINTS = {
   400: "请求不合法（字段值无效、查询图片无法获取或格式不受支持，或未通过内容审核）",
   401: "API Key 缺失或无效",
-  402: "账户余额不足，请到 platform.deepseek.com 充值",
+  402: "账户余额不足，请到对应搜索平台充值",
   403: "请求被安全策略拒绝",
   404: "未获取到可用内容（如网页无法抓取）",
   408: "读取请求体超时",
   413: "请求体超过大小限制",
-  429: "触发限流（每账号 Search 100 QPS / Fetch 25 QPS），请稍后重试",
-  500: "DeepSeek 服务器内部错误",
+  429: "触发限流，请稍后重试",
+  500: "服务端内部错误",
   503: "图片预处理服务繁忙，请稍后重试",
   504: "下游请求超时",
 };
@@ -101,15 +151,15 @@ function retryAfterMs(header) {
 }
 
 /**
- * 调用 DeepSeek 工具接口，返回 { data, ms }（ms 含重试耗时）。
+ * 调用搜索源接口，返回 { data, ms }（ms 含重试耗时）。
  * 网络错误与 HTTP 408/429/5xx 触发重试，超时与间隔均指数避让：
  * 第 n 次尝试的超时为 TIMEOUT_BASE_MS·2ⁿ（封顶 TIMEOUT_MAX_MS），第 n 次重试前等待 WAIT_BASE_MS·2ⁿ（封顶 WAIT_MAX_MS），
  * 服务端返回 Retry-After 时在其范围内优先遵循；重试耗尽或遇到其它 4xx 时抛 Error（带中文提示）。
+ * key 为调用方已解析好的 API Key，keyLabel 用于错误提示中的环境变量名。
  */
-async function apiPost(path, payload) {
-  const key = (process.env.DEEPSEEK_API_KEY || "").trim();
+async function apiPost(url, payload, key, keyLabel) {
   if (!key) {
-    throw new Error("未配置 DEEPSEEK_API_KEY 环境变量。请在 MCP 注册配置的 env 中填入 platform.deepseek.com 申请的 API Key。");
+    throw new Error(`未配置 ${keyLabel} 环境变量。请在 .env 或 MCP 注册配置的 env 中填入对应平台的 API Key。`);
   }
   const t0 = Date.now();
   let attempt = 0;
@@ -120,7 +170,7 @@ async function apiPost(path, payload) {
     // 服务端给出 Retry-After 时优先遵循（限定在 WAIT_BASE_MS ~ WAIT_MAX_MS），否则按 WAIT_BASE_MS 起步翻倍
     const wait = hintMs == null ? expo(WAIT_BASE_MS, WAIT_MAX_MS, attempt - 1) : Math.min(Math.max(hintMs, WAIT_BASE_MS), WAIT_MAX_MS);
     console.error(`[deepseek-search-mcp] ${why}，${wait}ms 后进行第 ${attempt}/${MAX_RETRIES} 次重试`);
-    await new Promise((resolve) => setTimeout(resolve, wait));
+    await new Promise((res) => setTimeout(res, wait));
   }
 
   for (;;) {
@@ -128,7 +178,7 @@ async function apiPost(path, payload) {
     let resp;
     let body;
     try {
-      resp = await fetch(API_BASE + path, {
+      resp = await fetch(url, {
         method: "POST",
         headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -193,15 +243,60 @@ function formatSearchResults(results, ms, note, label = "") {
   return lines.join("\n").trimEnd();
 }
 
+// ---- 网页搜索多源：按 API Key 是否存在依次回退 ----
+
+/** DeepSeek 网页搜索：count 上限 50，支持 need_content / ori_question / localization */
+async function deepseekWebSearch({ fullQuery, count, needContent, oriQuestion, localization }) {
+  const payload = { query: fullQuery, count, need_content: needContent };
+  if (oriQuestion) payload.ori_question = oriQuestion; // 长度上限由 schema 约束
+  if (localization) payload.localization = localization;
+  const { data, ms } = await apiPost(API_BASE + SEARCH_PATH, payload, getKey("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY");
+  return { data, ms, results: data.results || [] };
+}
+
+/** StepFun 网页搜索：n 上限 20，无 need_content / ori_question / localization（content 始终返回全文） */
+async function stepfunWebSearch({ fullQuery, count, note }) {
+  const n = Math.min(Math.max(count, 1), STEPFUN_COUNT_MAX);
+  const resultNote = count > STEPFUN_COUNT_MAX
+    ? note + `（提示: StepFun 单次最多返回 ${STEPFUN_COUNT_MAX} 条，已按 ${STEPFUN_COUNT_MAX} 条请求）`
+    : note;
+  const { data, ms } = await apiPost(
+    STEPFUN_BASE + STEPFUN_SEARCH_PATH,
+    { query: fullQuery, n },
+    getKey("STEPFUN_API_KEY", "STEP_API_KEY"),
+    "STEPFUN_API_KEY"
+  );
+  // 归一化为与 DeepSeek 一致的结果结构，复用 formatSearchResults（StepFun 的 time 映射为 date）
+  const results = (data.results || []).map((r) => ({
+    title: r.title,
+    url: r.url,
+    date: r.time,
+    snippet: r.snippet,
+    content: r.content,
+  }));
+  return { data, ms, results, note: resultNote };
+}
+
+// 网页搜索源优先级：按顺序取第一个「已配置 API Key」的源；新增搜索源在此追加即可参与回退
+const WEB_SEARCH_PROVIDERS = [
+  { id: "deepseek", keys: ["DEEPSEEK_API_KEY"], search: deepseekWebSearch },
+  { id: "stepfun", keys: ["STEPFUN_API_KEY", "STEP_API_KEY"], search: stepfunWebSearch },
+];
+
+/** 按是否配置 API Key 选择网页搜索源，未配置任何 Key 时返回 null */
+function resolveWebSearchProvider() {
+  return WEB_SEARCH_PROVIDERS.find((p) => p.keys.some((k) => getKey(k))) || null;
+}
+
 async function toolWebSearch(args) {
   const query = String(args.query ?? "").trim();
   if (!query) return text("query 不能为空。", true);
   if (query.length > QUERY_MAX) {
-    return text(`query 超过 DeepSeek 上限 ${QUERY_MAX} 字符（当前 ${query.length}），请缩短后重试。`, true);
+    return text(`query 超过上限 ${QUERY_MAX} 字符（当前 ${query.length}），请缩短后重试。`, true);
   }
-  const count = args.count ?? 10; // 官方: 1~50，默认 10（schema 已约束）
+  const count = args.count ?? 10; // schema 约束 1~50；StepFun 会再夹到自身上限
   const needContent = Boolean(args.need_content);
-  const oriQuestion = String(args.ori_question ?? "").trim(); // 官方字段: 用户原始问题，辅助意图理解
+  const oriQuestion = String(args.ori_question ?? "").trim(); // 用户原始问题，辅助意图理解（DeepSeek 生效）
 
   let ops;
   try {
@@ -215,21 +310,28 @@ async function toolWebSearch(args) {
   if (fullQuery.length > QUERY_MAX) {
     // 拼上时间过滤后超长时降级为不加时间过滤，保证搜索仍然可用
     fullQuery = query.slice(0, QUERY_MAX);
-    note = `（提示: query 已达 DeepSeek ${QUERY_MAX} 字符上限，freshness 时间过滤本次未生效）`;
+    note = `（提示: query 已达 ${QUERY_MAX} 字符上限，freshness 时间过滤本次未生效）`;
   }
 
-  const payload = { query: fullQuery, count, need_content: needContent };
-  if (oriQuestion) payload.ori_question = oriQuestion; // 长度上限由 schema 约束
-  if (args.localization) payload.localization = String(args.localization);
+  const provider = resolveWebSearchProvider();
+  if (!provider) {
+    return text("未配置任何搜索 API Key：请设置 DEEPSEEK_API_KEY 或 STEPFUN_API_KEY（可在 .env 中配置）。", true);
+  }
 
-  const { data, ms } = await apiPost(SEARCH_PATH, payload);
-  const results = data.results || [];
-  if (!results.length) return text("无搜索结果（空结果不计费）。" + note);
+  const { data, ms, results, note: resultNote = note } = await provider.search({
+    fullQuery,
+    count,
+    needContent,
+    oriQuestion,
+    localization: args.localization ? String(args.localization) : "",
+    note,
+  });
+  if (!results.length) return text("无搜索结果（空结果不计费）。" + resultNote);
 
   return {
     // 原始结构化数据透传，供支持 structuredContent 的客户端程序化消费
     structuredContent: data,
-    content: [{ type: "text", text: formatSearchResults(results, ms, note) }],
+    content: [{ type: "text", text: formatSearchResults(results, ms, resultNote) }],
   };
 }
 
@@ -292,7 +394,7 @@ async function toolImageSearch(args) {
   if (oriQuestion) payload.ori_question = oriQuestion;
   if (args.localization) payload.localization = String(args.localization);
 
-  const { data, ms } = await apiPost(SEARCH_PATH, payload);
+  const { data, ms } = await apiPost(API_BASE + SEARCH_PATH, payload, getKey("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY");
   const results = data.results || [];
   if (!results.length) return text("无搜索结果（空结果不计费）。");
 
@@ -308,10 +410,10 @@ async function toolImageSearch(args) {
 async function toolWebFetch(args) {
   const url = String(args.url ?? "").trim();
   if (!url) return text("url 不能为空。", true);
-  if (url.length > FETCH_URL_MAX) return text("url 超过 DeepSeek 上限 8192 字符。", true);
+  if (url.length > FETCH_URL_MAX) return text(`url 超过 DeepSeek 上限 ${FETCH_URL_MAX} 字符。`, true);
   if (!/^https?:\/\//.test(url)) return text("url 必须以 http:// 或 https:// 开头。", true);
 
-  const { data, ms } = await apiPost(FETCH_PATH, { url });
+  const { data, ms } = await apiPost(API_BASE + FETCH_PATH, { url }, getKey("DEEPSEEK_API_KEY"), "DEEPSEEK_API_KEY");
   const title = (data.title || "").trim();
   let content = (data.content || "").trim();
   if (!content) return text("页面无可用正文（不计费）。", true);
@@ -324,55 +426,52 @@ async function toolWebFetch(args) {
 
 const text = (t, isError = false) => ({ content: [{ type: "text", text: t }], isError });
 
-const SEARCH_QUERY_DESC = [
-  `搜索关键词或短语，必填，≤${QUERY_MAX} 字符。`,
+const SEARCH_QUERY_DESC = `Search keywords or phrase, required, ≤${QUERY_MAX} characters. Supports search syntax operators including but not limited to \`site:\`, \`-site:\`, \`-exclude\`, \`"exact phrase"\`, etc.`;
+
+// 检索操作符说明通过 MCP 的 server instructions（initialize 时下发给客户端）提供，不塞进参数说明
+const SEARCH_SYNTAX_GUIDE = [
+  "The query of this server's search tools (webSearch / imageSearch) supports the following search operators:",
   "",
-  "| 操作符 | 示例 | 说明 |",
-  "| --- | --- | --- |",
-  "| `site:` | `DeepSeek site:github.com` | 限定站点；多站点用空格分隔并以 OR 连接 |",
-  "| `-site:` | `DeepSeek -site:example.com` | 排除站点 |",
-  "| `-词` | `DeepSeek -广告` | 排除含该词的页面 |",
-  '| `-"..."` | `DeepSeek -"发布说明"` | 排除精确短语 |',
-  '| `"..."` | `DeepSeek "精确短语"` | 精确短语匹配 |',
-  "| `lang:` | `DeepSeek lang:zh,en` | 限定语言代码，逗号分隔 |",
-  "| `after:` / `before:` | `DeepSeek after:2025-01-01` | 按发布日期过滤；传 freshness 参数可自动生成 |",
+  "- site: limit to a site, e.g. `DeepSeek site:github.com`; separate multiple sites with spaces, joined with OR",
+  "- -site: exclude a site, e.g. `DeepSeek -site:example.com`",
+  "- -word: exclude pages containing the word, e.g. `DeepSeek -ads`",
+  '- -"...": exclude an exact phrase, e.g. `DeepSeek -"release notes"`',
+  '- "...": exact phrase match, e.g. `DeepSeek "exact phrase"`',
+  "- lang: limit to language codes, comma-separated, e.g. `DeepSeek lang:zh,en`",
+  "- after: / before: filter by publish date, e.g. `DeepSeek after:2025-01-01`; the freshness parameter generates these automatically",
+  "",
+  "Multiple operators can be combined.",
 ].join("\n");
 
 // webSearch 与 imageSearch 共用的参数 schema
-const COUNT_SCHEMA = z.number().int().min(1).max(50).optional().describe("返回结果数，1-50，默认 10");
+const COUNT_SCHEMA = z.number().int().min(1).max(50).optional().describe("Number of results to return, 1-50, default 10");
 const ORI_QUESTION_SCHEMA = z
   .string()
   .max(QUERY_MAX)
   .nullable()
   .optional()
-  .describe(`触发搜索的用户原始问题，可选，≤${QUERY_MAX} 字符。传入后 DeepSeek 能更好理解搜索意图`);
+  .describe(`The user's original question that triggered the search, optional, ≤${QUERY_MAX} characters. Providing it helps better understand the search intent`);
 const LOCALIZATION_SCHEMA = z
   .string()
   .optional()
-  .describe("用于优先返回本地化搜索结果的 IP 地址，可选。默认为空字符串");
+  .describe("Optional IP address used to prefer localized search results. Defaults to an empty string");
 
 const IMAGE_SEARCH_DESC =
-  "图片搜索（DeepSeek 自研搜索引擎）。不传图片时为以文搜图（query 必填）；" +
-  "传 image_url 或 image_base64 时为以图搜图（query 可选，作为辅助检索文本），可用 region 只搜索图片中的指定区域。" +
-  "支持 JPEG/PNG/GIF/WebP，单边 10~8192 像素。" +
-  "返回 Title/Meta/Image/Thumbnail/OriginImage/Content/URL 列表，同时提供 structuredContent 原始数据。" +
-  "Image/Thumbnail 为 7 天有效的临时链接，无需 API Key 即可直接访问；OriginImage 为原图地址，不保证可访问。" +
-  "计费与文本搜索相同，5 元/千次成功请求。";
+  "Image search. Without an image it performs text-to-image search (query required); with image_url or image_base64 it performs image-to-image search (query optional, used as auxiliary retrieval text), and region can restrict the search to a specific area of the image. " +
+  "Supports JPEG/PNG/GIF/WebP. Returns a Title/Meta/Image/Thumbnail/OriginImage/Content/URL list and also provides raw data via structuredContent. " +
+  "Image/Thumbnail are temporary links; OriginImage is the original image address.";
 
 // 三个工具都是只读的外部查询：不修改本地环境，但每次成功调用都会计费，因此不标记为幂等
 const TOOL_ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 
 function createServer() {
-  const server = new McpServer({ name, version });
+  const server = new McpServer({ name, version }, { instructions: SEARCH_SYNTAX_GUIDE });
 
   server.registerTool(
     "webSearch",
     {
-      annotations: { ...TOOL_ANNOTATIONS, title: "联网网页搜索" },
-      description:
-        "联网网页搜索（DeepSeek 自研搜索引擎，多语言，过滤 SEO 作弊与低质内容；搜图请用 imageSearch）。" +
-        "返回 Title/Meta(发布日期、权威度、相关性)/Content/URL 列表，" +
-        "同时提供 structuredContent 原始数据。计费 5 元/千次成功请求。",
+      annotations: { ...TOOL_ANNOTATIONS, title: "Web Search" },
+      description: "Web search",
       inputSchema: z.object({
         query: z.string().min(1).describe(SEARCH_QUERY_DESC),
         count: COUNT_SCHEMA,
@@ -380,15 +479,15 @@ function createServer() {
           .string()
           .optional()
           .describe(
-            "时效过滤，可选。pd=过去24小时 pw=过去7天 pm=过去31天 py=过去365天，或 YYYY-MM-DDtoYYYY-MM-DD；" +
-              "自动翻译为 after:/before: 操作符"
+            "Time filter, optional. pd=past 24 hours, pw=past 7 days, pm=past 31 days, py=past 365 days, or YYYY-MM-DDtoYYYY-MM-DD; " +
+              "automatically translated into after:/before: operators"
           ),
         ori_question: ORI_QUESTION_SCHEMA,
         localization: LOCALIZATION_SCHEMA,
         need_content: z
           .boolean()
           .optional()
-          .describe("是否返回页面全文（content 字段），默认 false 只返回摘要。开启后单条信息量更大"),
+          .describe("Whether to return the full page text (content field). Default false returns only snippets; enabling it gives more information per result"),
       }),
     },
     toolWebSearch
@@ -397,23 +496,23 @@ function createServer() {
   server.registerTool(
     "imageSearch",
     {
-      annotations: { ...TOOL_ANNOTATIONS, title: "图片搜索" },
+      annotations: { ...TOOL_ANNOTATIONS, title: "Image Search" },
       description: IMAGE_SEARCH_DESC,
       inputSchema: z.object({
         query: z
           .string()
           .max(QUERY_MAX)
           .optional()
-          .describe("搜索词。以文搜图时必填；以图搜图时可选，作为辅助检索文本"),
+          .describe("Search term. Required for text-to-image search; optional for image-to-image search as auxiliary retrieval text"),
         image_url: z
           .string()
           .max(IMAGE_URL_MAX)
           .optional()
-          .describe("以图搜图的查询图片地址，http/https，不得包含用户名或密码；与 image_base64 二选一"),
+          .describe("Query image URL for image-to-image search, http/https, must not contain a username or password; mutually exclusive with image_base64"),
         image_base64: z
           .string()
           .optional()
-          .describe("以图搜图的查询图片，纯 Base64（带 data: 前缀会自动剥离），解码后 ≤32 MiB；与 image_url 二选一"),
+          .describe("Query image for image-to-image search, raw Base64 (a data: prefix is stripped automatically), ≤32 MiB after decoding; mutually exclusive with image_url"),
         region: z
           .object({
             x_min: z.number().min(0).max(1).optional(),
@@ -422,14 +521,14 @@ function createServer() {
             y_max: z.number().min(0).max(1).optional(),
           })
           .optional()
-          .describe("只搜索图片中的指定区域，相对坐标 0~1；缺省为整图。需满足 x_max > x_min、y_max > y_min"),
+          .describe("Restrict the search to a specific area of the image, relative coordinates 0~1; defaults to the whole image. Requires x_max > x_min and y_max > y_min"),
         count: COUNT_SCHEMA,
         ori_question: ORI_QUESTION_SCHEMA,
         localization: LOCALIZATION_SCHEMA,
         need_content: z
           .boolean()
           .optional()
-          .describe("是否返回页面图文内容（content 字段），默认 false 只返回摘要。开启后单条信息量更大"),
+          .describe("Whether to return page image-and-text content (content field). Default false returns only snippets; enabling it gives more information per result"),
       }),
     },
     toolImageSearch
@@ -438,14 +537,10 @@ function createServer() {
   server.registerTool(
     "webFetch",
     {
-      annotations: { ...TOOL_ANNOTATIONS, title: "网页抓取" },
-      description:
-        "抓取单个网页，返回 Markdown 格式的标题与正文（DeepSeek Fetch API）。" +
-        "适合搜索命中后读取全文。计费 5 元/千次成功请求。",
+      annotations: { ...TOOL_ANNOTATIONS, title: "Web Fetch" },
+      description: "Fetch a single web page's contents. Use it when you don't have any other integrated WebFetch tools, or they don't run well.",
       inputSchema: z.object({
-        url: z
-          .string()
-          .describe("要抓取的网页地址，http/https，≤8192 字符，不得包含用户名或密码"),
+        url: z.string(),
       }),
     },
     toolWebFetch
@@ -455,13 +550,14 @@ function createServer() {
 }
 
 function readConfig() {
-  if (!process.env.DEEPSEEK_API_KEY) {
+  if (!resolveWebSearchProvider()) {
     // 与 SDK 错误口径一致：启动期直接失败并给出中文指引
-    throw new Error("未配置 DEEPSEEK_API_KEY 环境变量。请在 MCP 注册配置的 env 中填入 platform.deepseek.com 申请的 API Key。");
+    throw new Error("未配置任何搜索 API Key：请设置 DEEPSEEK_API_KEY 或 STEPFUN_API_KEY（可在 .env 中配置）。");
   }
 }
 
 try {
+  loadDotEnv();
   readConfig();
   serveStdio(() => createServer());
 } catch (error) {
